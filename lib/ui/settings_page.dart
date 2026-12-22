@@ -382,7 +382,7 @@ class SettingsPage extends StatelessWidget {
   }
 }
 
-/// How much the image cache holds, with a button to empty it.
+/// How much the caches hold, with a button to empty it.
 class _CacheCard extends StatefulWidget {
   const _CacheCard();
 
@@ -415,10 +415,10 @@ class _CacheCardState extends State<_CacheCard> {
       children: [
         SettingsTile(
           icon: Icons.storage_rounded,
-          title: 'Image cache',
+          title: 'Cache',
           subtitle: snapshot.hasData
-              ? '${formatBytes(snapshot.data!)} of thumbnails, avatars and '
-                    'viewed images'
+              ? '${formatBytes(snapshot.data!)} of thumbnails, avatars, '
+                    'viewed images and saved pages'
               : 'Measuring…',
           trailing: TextButton(
             onPressed: _clearing || (snapshot.data ?? 0) == 0 ? null : _clear,

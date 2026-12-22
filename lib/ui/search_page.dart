@@ -16,8 +16,8 @@ import 'widgets.dart';
 /// filtered on the device, or any tag typed in).
 ///
 /// Artist search filters Pawchive's full creator list on the device; the
-/// list (~16 MB) is downloaded the first time this page needs it per
-/// session. Post search uses the API's `q` parameter.
+/// list (~16 MB) is downloaded the first time a page needs it and saved for
+/// later launches. Post search uses the API's `q` parameter.
 class SearchPage extends StatefulWidget {
   const SearchPage({super.key});
 
@@ -32,8 +32,19 @@ class _SearchPageState extends State<SearchPage>
   Timer? _debounce;
   String _query = '';
   OffsetFeed? _posts;
-  late final Future<List<Creator>> _creators = AppScope.read(context)
-      .allCreators();
+  late Future<List<Creator>> _creators;
+  int? _revision;
+
+  /// The list changes with the enabled providers, and when a saved one has
+  /// been renewed.
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final state = AppScope.of(context);
+    if (state.creatorsRevision == _revision) return;
+    _revision = state.creatorsRevision;
+    _creators = state.allCreators();
+  }
 
   @override
   void dispose() {
@@ -135,16 +146,38 @@ class _SearchPageState extends State<SearchPage>
   );
 }
 
-class _ArtistResults extends StatelessWidget {
+class _ArtistResults extends StatefulWidget {
   const _ArtistResults({required this.creators, required this.query});
 
   final Future<List<Creator>> creators;
   final String query;
 
+  @override
+  State<_ArtistResults> createState() => _ArtistResultsState();
+}
+
+class _ArtistResultsState extends State<_ArtistResults> {
   static const _limit = 100;
 
+  // Going through every artist takes a moment and any app state change
+  // rebuilds this, so the matches are kept until the query or list changes.
+  List<Creator>? _matches;
+  List<Creator>? _matchedFrom;
+  String? _matchedQuery;
+
+  List<Creator> _results(List<Creator> all) {
+    if (_matches == null ||
+        !identical(_matchedFrom, all) ||
+        _matchedQuery != widget.query) {
+      _matches = _match(all);
+      _matchedFrom = all;
+      _matchedQuery = widget.query;
+    }
+    return _matches!;
+  }
+
   List<Creator> _match(List<Creator> all) {
-    final q = query.toLowerCase();
+    final q = widget.query.toLowerCase();
     final matches = all
         .where(
           (c) =>
@@ -172,6 +205,7 @@ class _ArtistResults extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
+    final query = widget.query;
     if (query.isEmpty) {
       final follows = state.follows;
       return ListView(
@@ -189,7 +223,7 @@ class _ArtistResults extends StatelessWidget {
       );
     }
     return FutureBuilder<List<Creator>>(
-      future: creators,
+      future: widget.creators,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           return StatusView(
@@ -203,10 +237,10 @@ class _ArtistResults extends StatelessWidget {
           return const StatusView(
             icon: Icons.downloading_rounded,
             title: 'Loading the artist list…',
-            body: 'This happens once per session.',
+            body: 'The list is large; this takes a moment the first time.',
           );
         }
-        final results = _match(all);
+        final results = _results(all);
         if (results.isEmpty) {
           return StatusView(
             icon: Icons.search_off_rounded,

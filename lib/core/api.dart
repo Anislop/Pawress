@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import 'config.dart';
+import 'connection.dart';
 import 'models.dart';
 
 class ApiException implements Exception {
@@ -25,7 +26,7 @@ class ApiException implements Exception {
 /// `o` offset.
 class SiteApi {
   SiteApi(this.provider, {http.Client? client, this.session})
-    : _client = client ?? http.Client();
+    : _client = client ?? keepAliveClient();
 
   final Provider provider;
   final http.Client _client;
@@ -58,14 +59,23 @@ class SiteApi {
     Map<String, String>? headers,
     bool followRedirects = true,
   }) async {
-    final request = http.Request(method, uri)
-      ..headers.addAll(headers ?? _headers)
-      ..followRedirects = followRedirects;
-    final http.Response response;
-    try {
-      response = await http.Response.fromStream(
+    Future<http.Response> attempt() async {
+      final request = http.Request(method, uri)
+        ..headers.addAll(headers ?? _headers)
+        ..followRedirects = followRedirects;
+      return http.Response.fromStream(
         await _client.send(request).timeout(const Duration(seconds: 30)),
       );
+    }
+
+    final http.Response response;
+    try {
+      response = await attempt().onError<http.ClientException>((e, trace) {
+        // The server may have closed a kept connection just as it was
+        // reused; a new one settles whether the site is really unreachable.
+        if (method != 'GET') Error.throwWithStackTrace(e, trace);
+        return attempt();
+      });
     } catch (_) {
       throw ApiException(
         'Could not reach ${provider.name}. Check your connection.',
@@ -93,24 +103,29 @@ class SiteApi {
     return response;
   }
 
-  Future<Object?> _get(String path, [Map<String, String?>? query]) async {
-    final response = await _send('GET', _uri(path, query));
-    final body = utf8.decode(response.bodyBytes);
-    // Creator post pages run to a megabyte or more; decode off the UI thread.
-    if (body.length > 64 * 1024) return await compute(_decodeJson, body);
-    return jsonDecode(body);
+  Future<Object?> _get(String path, [Map<String, String?>? query]) =>
+      _read(path, query, _asIs);
+
+  /// The response read with [parse], a top-level function so it can run in
+  /// another isolate: creator post pages run to a megabyte or more, and
+  /// decoding them or building their posts here would drop frames.
+  Future<T> _read<T>(
+    String path,
+    Map<String, String?>? query,
+    T Function(Object? json) parse,
+  ) async {
+    final body = (await _send('GET', _uri(path, query))).bodyBytes;
+    return body.length > 64 * 1024
+        ? await compute(_parseBody<T>, (body, parse))
+        : _parseBody((body, parse));
   }
 
-  List<Map<String, dynamic>> _maps(Object? json) => [
-    for (final item in (json is List ? json : const []))
-      if (item is Map<String, dynamic>) item,
-  ];
-
   /// Site-wide recent posts, optionally searched with [query].
-  Future<List<Post>> recentPosts({int offset = 0, String? query}) async =>
-      _maps(
-        await _get('/posts', {'o': offset == 0 ? null : '$offset', 'q': query}),
-      ).map(Post.fromJson).toList();
+  Future<List<Post>> recentPosts({int offset = 0, String? query}) => _read(
+    '/posts',
+    {'o': offset == 0 ? null : '$offset', 'q': query},
+    _parsePosts,
+  );
 
   Future<Creator> creator(String service, String id) async {
     final json = await _get('/$service/user/$id/profile');
@@ -126,13 +141,11 @@ class SiteApi {
     int offset = 0,
     String? query,
     String? tag,
-  }) async => _maps(
-    await _get('/$service/user/$id', {
-      'o': offset == 0 ? null : '$offset',
-      'q': query,
-      'tag': tag,
-    }),
-  ).map(Post.fromJson).toList();
+  }) => _read('/$service/user/$id', {
+    'o': offset == 0 ? null : '$offset',
+    'q': query,
+    'tag': tag,
+  }, _parsePosts);
 
   Future<Post> post(String service, String creatorId, String postId) async {
     final json = await _get('/$service/user/$creatorId/post/$postId');
@@ -175,8 +188,9 @@ class SiteApi {
           .map(Comment.fromJson)
           .toList();
 
-  /// Every archived creator, about 16 MB of JSON. Only the creator search
-  /// uses it, and it caches the result for the session.
+  /// Every archived creator, most favorited first: about 16 MB of JSON
+  /// (3 MB compressed). Popular and the artist search use it; [AppState]
+  /// keeps it between launches.
   Future<List<Creator>> allCreators() async {
     final response = await _send('GET', _uri('/creators'));
     return compute(_decodeCreators, response.bodyBytes);
@@ -329,17 +343,12 @@ class SiteApi {
 class CoomerApi extends SiteApi {
   CoomerApi({super.client}) : super(Provider.coomer);
 
-  /// Site-wide lists are wrapped as `{count, true_count, posts}`.
-  List<Post> _posts(Object? json) =>
-      _maps(json is Map<String, dynamic> ? json['posts'] : json)
-          .map(Post.fromJson)
-          .toList();
-
   @override
-  Future<List<Post>> recentPosts({int offset = 0, String? query}) async =>
-      _posts(
-        await _get('/posts', {'o': offset == 0 ? null : '$offset', 'q': query}),
-      );
+  Future<List<Post>> recentPosts({int offset = 0, String? query}) => _read(
+    '/posts',
+    {'o': offset == 0 ? null : '$offset', 'q': query},
+    _parseWrappedPosts,
+  );
 
   @override
   Future<List<Post>> creatorPosts(
@@ -348,13 +357,11 @@ class CoomerApi extends SiteApi {
     int offset = 0,
     String? query,
     String? tag,
-  }) async => _posts(
-    await _get('/$service/user/$id/posts', {
-      'o': offset == 0 ? null : '$offset',
-      'q': query,
-      'tag': tag,
-    }),
-  );
+  }) => _read('/$service/user/$id/posts', {
+    'o': offset == 0 ? null : '$offset',
+    'q': query,
+    'tag': tag,
+  }, _parseWrappedPosts);
 
   @override
   Future<List<CreatorTag>> tags(String service, String id) async =>
@@ -398,8 +405,10 @@ class CoomerApi extends SiteApi {
   );
 
   @override
-  Future<List<Post>> taggedPosts(String tag, {int offset = 0}) async => _posts(
-    await _get('/posts', {'tag': tag, 'o': offset == 0 ? null : '$offset'}),
+  Future<List<Post>> taggedPosts(String tag, {int offset = 0}) => _read(
+    '/posts',
+    {'tag': tag, 'o': offset == 0 ? null : '$offset'},
+    _parseWrappedPosts,
   );
 
   /// An unknown hash is a 200 with no posts here, not a 404.
@@ -532,10 +541,15 @@ class ArchiveApi {
     String postId,
   ) => _of(service).comments(service, creatorId, postId);
 
-  /// Every enabled provider's creators.
-  Future<List<Creator>> allCreators() async => [
-    for (final creators in await _each((api) => api.allCreators())) ...creators,
-  ];
+  /// Every enabled provider's creators, most favorited first. [load] takes
+  /// the place of the download, so a saved list can be used.
+  Future<List<Creator>> allCreators({
+    Future<List<Creator>> Function(SiteApi api)? load,
+  }) async {
+    final lists = await _each(load ?? (api) => api.allCreators());
+    if (lists.length == 1) return lists.first;
+    return [for (final creators in lists) ...creators]..sort(_byFavorites);
+  }
 
   Future<List<DirectMessage>> directMessages(String service, String id) =>
       _of(service).directMessages(service, id);
@@ -662,12 +676,30 @@ PopularPage parsePopularJson(Object? json) {
   );
 }
 
-Object? _decodeJson(String body) => jsonDecode(body);
+T _parseBody<T>((Uint8List body, T Function(Object? json) parse) job) =>
+    job.$2(jsonDecode(utf8.decode(job.$1)));
+
+Object? _asIs(Object? json) => json;
+
+List<Map<String, dynamic>> _maps(Object? json) => [
+  for (final item in (json is List ? json : const []))
+    if (item is Map<String, dynamic>) item,
+];
+
+List<Post> _parsePosts(Object? json) => [
+  for (final item in _maps(json)) Post.fromJson(item),
+];
+
+/// Coomer's site-wide lists are wrapped as `{count, true_count, posts}`.
+List<Post> _parseWrappedPosts(Object? json) =>
+    _parsePosts(json is Map<String, dynamic> ? json['posts'] : json);
+
+int _byFavorites(Creator a, Creator b) => b.favorited.compareTo(a.favorited);
 
 List<Creator> _decodeCreators(List<int> bytes) => [
   for (final item in jsonDecode(utf8.decode(bytes)) as List)
     if (item is Map<String, dynamic>) Creator.fromJson(item),
-];
+]..sort(_byFavorites);
 
 final _dmCard = RegExp(
   r'<article\s+class="dm-card[^"]*"[^>]*>(.*?)</article>',

@@ -27,6 +27,11 @@ applies.
   once**. The media viewer only loads the full file for the page on screen,
   and creator lookups and update checks are throttled.
 - Paged endpoints return **50 items** per page; page with `o` (offset).
+- The API answers in about 60 ms on an open connection (measured
+  2026-12-22), so waiting is mostly round trips and page size: an artist's
+  page is 20 KB compressed at the median but can pass 380 KB (1.2 MB of
+  JSON). Prefer fewer steps that wait on each other over more requests at
+  once. Thumbnails are immutable (`max-age` of a year).
 
 ## Endpoints used
 
@@ -42,7 +47,7 @@ applies.
 | `GET /{service}/user/{id}/links` | Linked creator accounts on other services |
 | `GET /{service}/user/{id}/fancards` | Fanbox only. `[{id, user_id, file_id, price, hash, ext, mime, size, added, ...}]` with no `path`; see Quirks. |
 | `GET /{service}/user/{id}/post/{post}/comments` | `[{id, parent_id, commenter_name, content, published}]` |
-| `GET /creators` | Every creator, about 16 MB. Only used by artist search, once per session. |
+| `GET /creators` | Every creator (about 100,000), 16 MB or 3 MB compressed, cached at the edge for 5 minutes. Used by Popular and artist search; saved on the device and renewed after 6 hours. |
 | `GET /search_hash/{sha256}` | Hash lookup. `{hash, posts, discord_posts}`: `posts` are post objects with a short `content`, archived `file`s (with `node`) and `attachments`; `discord_posts` is a list or `null`. An unknown hash is a **404** with body `{}`. The schema also lists `mime`, `size`, `ext` and dates, which the live response leaves out. |
 | `GET /account/favorites?type=artist` | Needs the session cookie (401 otherwise). |
 | `GET /account/favorites?type=post` | The account's favorite posts, read as posts (`id`, `user`, `service`, ...). Needs the session cookie. Not checked against a live account; the schema only lists creator fields. |

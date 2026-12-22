@@ -1,10 +1,14 @@
+import 'dart:collection';
+
 import 'package:flutter/foundation.dart';
 
 import 'api.dart';
 import 'config.dart';
 import 'models.dart';
 
-/// A list of posts loaded a page at a time.
+/// A list of posts loaded a page at a time. A refresh can keep the posts
+/// already shown until the new ones arrive, and [seed] starts a feed with
+/// the last session's, so there is something to read while it loads.
 abstract class Feed extends ChangeNotifier {
   final List<Post> posts = [];
   bool loading = false;
@@ -15,6 +19,28 @@ abstract class Feed extends ChangeNotifier {
 
   final _keys = <String>{};
   int _generation = 0;
+  bool _stale = false;
+  List<Post>? _fresh;
+
+  /// Whether the user has scrolled into the posts, set by the list showing
+  /// them. A refresh then waits as [hasFresh] rather than moving what is
+  /// being read.
+  bool reading = false;
+
+  /// Called with the first page of every refresh, to save it.
+  void Function(List<Post> posts)? onRefreshed;
+
+  /// The posts shown are from before a refresh that hasn't finished (or
+  /// failed), or from the last session.
+  bool get stale => _stale;
+
+  /// A refresh finished while the user was [reading]; [showFresh] shows it.
+  bool get hasFresh => _fresh != null;
+
+  /// Identifies the refresh in progress. A [fetchNext] that awaits checks
+  /// it before touching paging state a later [reset] may have cleared.
+  @protected
+  int get generation => _generation;
 
   /// Fetches the next batch, or nothing when there is none.
   @protected
@@ -24,19 +50,63 @@ abstract class Feed extends ChangeNotifier {
   @protected
   void reset() {}
 
-  Future<void> refresh() async {
+  /// Starts with [saved] posts, [stale] until the first refresh.
+  void seed(List<Post> saved) {
+    if (posts.isNotEmpty || loading) return;
+    _add(saved);
+    _stale = posts.isNotEmpty;
+  }
+
+  /// Loads from the start again. With [keep], the posts shown stay until
+  /// the new ones are here; leave it off when they no longer belong, such as
+  /// after switching to another range.
+  Future<void> refresh({bool keep = false}) async {
     _generation++;
-    posts.clear();
-    _keys.clear();
+    if (!keep) _clear();
+    _stale = posts.isNotEmpty;
+    _fresh = null;
     done = false;
     error = null;
     loading = false;
     reset();
-    await loadMore();
+    await _load();
+  }
+
+  /// Puts the posts a refresh brought in place of the old ones.
+  void showFresh() {
+    final fresh = _fresh;
+    if (fresh == null) return;
+    _replace(fresh);
+    notifyListeners();
   }
 
   Future<void> loadMore() async {
-    if (loading || done) return;
+    if (hasFresh) return showFresh();
+    // The next page follows the refreshed posts, not the old ones.
+    if (loading || done || _stale) return;
+    await _load();
+  }
+
+  void _clear() {
+    posts.clear();
+    _keys.clear();
+  }
+
+  void _add(List<Post> batch) {
+    for (final post in batch) {
+      if (_keys.add(post.key)) posts.add(post);
+    }
+  }
+
+  void _replace(List<Post> batch) {
+    _clear();
+    _add(batch);
+    _stale = false;
+    _fresh = null;
+  }
+
+  Future<void> _load() async {
+    final first = _stale || posts.isEmpty;
     final generation = _generation;
     loading = true;
     error = null;
@@ -45,9 +115,14 @@ abstract class Feed extends ChangeNotifier {
       final batch = await fetchNext();
       if (generation != _generation) return;
       if (batch.isEmpty) done = true;
-      for (final post in batch) {
-        if (_keys.add('${post.creatorKey}/${post.id}')) posts.add(post);
+      if (!_stale) {
+        _add(batch);
+      } else if (reading && batch.isNotEmpty) {
+        _fresh = batch;
+      } else {
+        _replace(batch);
       }
+      if (first) onRefreshed?.call(batch);
     } on ApiException catch (e) {
       if (generation == _generation) error = e.message;
     } catch (e) {
@@ -77,7 +152,9 @@ class OffsetFeed extends Feed {
 
   @override
   Future<List<Post>> fetchNext() async {
+    final started = generation;
     final page = await _fetch(_offset);
+    if (started != generation) return const [];
     _offset += pageSize;
     if (page.length < pageSize) done = true;
     return transform(page);
@@ -138,9 +215,12 @@ class PopularFeed extends Feed {
       _provider = _api.browse;
       _ranges = null;
     }
+    final started = generation;
     var start = date;
     if (start == null && period != PopularPeriod.day) {
-      _ranges ??= (await _api.popularPosts()).ranges;
+      final ranges = _ranges ?? (await _api.popularPosts()).ranges;
+      if (started != generation) return const [];
+      _ranges = ranges;
       start = _ranges![period]?.current;
       if (start == null) return const [];
     }
@@ -149,7 +229,10 @@ class PopularFeed extends Feed {
       date: start,
       offset: _offset,
     );
+    if (started != generation) return const [];
     if (_offset == 0) {
+      // The day's page links the newest week and month too.
+      if (start == null) _ranges = page.ranges;
       label = page.label;
       previousDate = page.ranges[period]?.previous;
       nextDate = page.ranges[period]?.next;
@@ -175,20 +258,22 @@ class FollowingFeed extends Feed {
   /// Concurrent creator requests.
   static const _parallel = 3;
 
-  final _sources = <String, _Source>{};
+  var _sources = <String, _Source>{};
 
+  /// A new map, so a load still running keeps to its own.
   @override
-  void reset() => _sources.clear();
+  void reset() => _sources = {};
 
   @override
   Future<List<Post>> fetchNext() async {
+    final sources = _sources;
     for (final follow in _follows()) {
-      _sources.putIfAbsent(follow.key, () => _Source(follow.creator));
+      sources.putIfAbsent(follow.key, () => _Source(follow.creator));
     }
     final batch = <Post>[];
     while (batch.length < _batch) {
-      await _fill();
-      final live = _sources.values.where((s) => s.buffer.isNotEmpty).toList();
+      await _fill(sources.values);
+      final live = sources.values.where((s) => s.buffer.isNotEmpty).toList();
       if (live.isEmpty) break;
       live.sort(
         (a, b) => _time(b.buffer.first).compareTo(_time(a.buffer.first)),
@@ -201,17 +286,20 @@ class FollowingFeed extends Feed {
   static DateTime _time(Post post) =>
       post.date ?? DateTime.fromMillisecondsSinceEpoch(0);
 
-  /// Loads the next page for every source that has run out.
-  Future<void> _fill() async {
-    final empty = _sources.values
-        .where((s) => s.buffer.isEmpty && !s.done)
-        .toList();
-    for (var i = 0; i < empty.length; i += _parallel) {
-      await Future.wait(empty.skip(i).take(_parallel).map(_load));
+  /// Loads the next page for every source that has run out, starting the
+  /// next one as soon as any finishes so a slow creator holds up nobody.
+  Future<void> _fill(Iterable<_Source> sources) async {
+    final empty = Queue.of(sources.where((s) => s.buffer.isEmpty && !s.done));
+    Future<void> work() async {
+      while (empty.isNotEmpty) {
+        await _loadSource(empty.removeFirst(), sources);
+      }
     }
+
+    await Future.wait([for (var i = 0; i < _parallel; i++) work()]);
   }
 
-  Future<void> _load(_Source source) async {
+  Future<void> _loadSource(_Source source, Iterable<_Source> sources) async {
     final creator = source.creator;
     final List<Post> page;
     try {
@@ -222,7 +310,7 @@ class FollowingFeed extends Feed {
       );
     } on ApiException {
       // One unreachable creator should not block the rest of the feed.
-      if (_sources.values.every((s) => s == source || s.done)) rethrow;
+      if (sources.every((s) => s == source || s.done)) rethrow;
       source.done = true;
       return;
     }

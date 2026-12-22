@@ -52,6 +52,7 @@ class _PopularTabState extends State<PopularTab>
 
   String? _sources;
   Provider? _site;
+  int? _revision;
 
   @override
   bool get wantKeepAlive => true;
@@ -65,10 +66,12 @@ class _PopularTabState extends State<PopularTab>
     final sources = state.sourceKey;
     final site = state.browse;
     if (_sources != null && sources != _sources) {
-      _creators = null;
       _service = null;
       _sorted = null;
     }
+    // Other sites, or a newer list than the saved one shown until now.
+    if (state.creatorsRevision != _revision) _creators = null;
+    _revision = state.creatorsRevision;
     if (_site != null && (site != _site || sources != _sources)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _posts.showRange(null);
@@ -101,7 +104,8 @@ class _PopularTabState extends State<PopularTab>
     final epoch = DateTime.utc(1970);
     switch (_sort) {
       case _ArtistSort.favorites:
-        list.sort((a, b) => b.favorited.compareTo(a.favorited));
+        // The order the list comes in.
+        break;
       case _ArtistSort.updated:
         list.sort((a, b) => (b.updated ?? epoch).compareTo(a.updated ?? epoch));
       case _ArtistSort.indexed:

@@ -149,7 +149,7 @@ class Notifier {
   Notifier._();
 
   static final _plugin = FlutterLocalNotificationsPlugin();
-  static bool _ready = false;
+  static Future<void>? _started;
 
   /// Creator keys from tapped notifications, for the app to open.
   static final taps = StreamController<String>.broadcast();
@@ -177,9 +177,9 @@ class Notifier {
         AndroidFlutterLocalNotificationsPlugin
       >();
 
-  static Future<void> init() async {
-    if (_ready) return;
-    _ready = true;
+  static Future<void> init() => _started ??= _init();
+
+  static Future<void> _init() async {
     try {
       await _plugin.initialize(
         settings: const InitializationSettings(
@@ -192,13 +192,18 @@ class Notifier {
       );
     } catch (_) {
       // Let a later call try again.
-      _ready = false;
+      _started = null;
       rethrow;
     }
   }
 
   /// The creator key of the notification that launched the app, if any.
   static Future<String?> launchPayload() async {
+    try {
+      await init();
+    } catch (_) {
+      // main reports it.
+    }
     final details = await _plugin.getNotificationAppLaunchDetails();
     return details?.didNotificationLaunchApp == true
         ? details?.notificationResponse?.payload
