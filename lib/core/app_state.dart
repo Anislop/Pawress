@@ -7,6 +7,7 @@ import 'app_update.dart';
 import 'backup.dart';
 import 'config.dart';
 import 'creators.dart';
+import 'disk_cache.dart';
 import 'downloads.dart';
 import 'for_you.dart';
 import 'intents.dart';
@@ -18,11 +19,14 @@ import 'updates.dart';
 /// and update notices. Screens listen to it and call its methods; it persists every
 /// change through [Store].
 class AppState extends ChangeNotifier {
-  AppState({Store? store, ArchiveApi? api})
+  AppState({Store? store, ArchiveApi? api, DiskCache? cache})
     : store = store ?? Store(),
+      cache = cache ?? DiskCache(),
       api = api ?? ArchiveApi() {
     this.api.onUnauthorized = () => unawaited(_expireSession());
-    directory = CreatorDirectory(this.api);
+    directory = CreatorDirectory(this.api)
+      ..onLookups = () =>
+          unawaited(this.cache.saveProfiles([...directory.lookups]));
     downloads = DownloadManager(this.api)
       ..onIdle = (saved, failed) {
         _downloadNotification?.finish(saved, failed);
@@ -42,6 +46,7 @@ class AppState extends ChangeNotifier {
       _downloadNotification ??= DownloadNotification(downloads);
 
   final Store store;
+  final DiskCache cache;
   final ArchiveApi api;
   late final CreatorDirectory directory;
   late final DownloadManager downloads;
@@ -87,6 +92,12 @@ class AppState extends ChangeNotifier {
   List<UpdateNotice>? _alert;
 
   Future<List<Creator>>? _allCreators;
+
+  /// Changes when [allCreators] has a different list to give.
+  int creatorsRevision = 0;
+
+  /// How the home feeds started last time, until the home screen takes them.
+  final _savedFeeds = <String, List<Post>>{};
   final _popularTags = <Provider, Future<List<CreatorTag>>>{};
 
   bool get signedIn => api.session != null;
@@ -152,6 +163,7 @@ class AppState extends ChangeNotifier {
     if (_sources != sourceKey) {
       _sources = sourceKey;
       _allCreators = null;
+      creatorsRevision++;
       _popularTags.clear();
     }
   }
@@ -160,25 +172,49 @@ class AppState extends ChangeNotifier {
   int get unreadNotices => notices.where((n) => !n.read).length;
 
   Future<void> init() async {
-    onboarded = await store.onboarded();
-    settings = await store.settings();
-    _applyProviders();
-    api.session = await store.session();
-    accountName = await store.accountName();
-    follows = await store.follows();
-    _setFavorites(await store.favorites());
-    _setLikes(await store.likes());
-    notices = await store.notices();
-    blocklist = await store.blocklist();
-    _setDislikes(await store.dislikes());
-    _setHistory(await store.history());
-    followingSeenAt = await store.followingSeenAt();
+    // All at once: each is a trip to Android and back, and the splash
+    // screen waits for the last.
+    await Future.wait([
+      store.onboarded().then((value) => onboarded = value),
+      store.settings().then((value) async {
+        settings = value;
+        _applyProviders();
+        await Future.wait([_loadFeed(forYouFeed), _loadFeed(followingFeed)]);
+      }),
+      store.session().then((value) => api.session = value),
+      store.accountName().then((value) => accountName = value),
+      store.follows().then((value) => follows = value),
+      store.favorites().then(_setFavorites),
+      store.likes().then(_setLikes),
+      store.notices().then((value) => notices = value),
+      store.blocklist().then((value) => blocklist = value),
+      store.dislikes().then(_setDislikes),
+      store.history().then(_setHistory),
+      store.followingSeenAt().then((value) => followingSeenAt = value),
+      cache.profiles().then((value) => directory.restore(value ?? const {})),
+    ]);
     directory.remember(follows.map((f) => f.creator));
     initialized = true;
     notifyListeners();
     unawaited(_schedule());
     if (signedIn) unawaited(syncFavorites());
   }
+
+  // The home feeds' first posts, saved so the next launch opens with them.
+
+  static const forYouFeed = 'for-you';
+  static const followingFeed = 'following';
+
+  Future<void> _loadFeed(String name) async {
+    final posts = await cache.feed(name, sourceKey);
+    if (posts != null) _savedFeeds[name] = posts;
+  }
+
+  /// The saved posts of [name], once.
+  List<Post> takeSavedFeed(String name) => _savedFeeds.remove(name) ?? const [];
+
+  Future<void> saveFeed(String name, List<Post> posts) =>
+      cache.saveFeed(name, sourceKey, posts);
 
   /// Picks up follows and notices the background check wrote. With
   /// [alert], notices that are new since the last load become an in-app
@@ -783,15 +819,78 @@ class AppState extends ChangeNotifier {
 
   // Creator search.
 
-  /// Every enabled provider's creators, downloaded once per session for the
-  /// search page.
+  /// Saved artist lists younger than this are used without asking the site.
+  static const _creatorsFreshFor = Duration(hours: 6);
+
+  /// With data saver holding back, older ones do too.
+  static const _creatorsKeptFor = Duration(days: 7);
+
+  /// Every enabled provider's creators, most favorited first, for Popular
+  /// and the search page. A saved list is given at once; when it's old, a
+  /// new one is downloaded meanwhile and [creatorsRevision] changes once
+  /// it's here.
   Future<List<Creator>> allCreators() {
-    final pending = _allCreators ??= api.allCreators();
-    pending.catchError((Object _) {
-      _allCreators = null;
-      return <Creator>[];
-    });
-    return pending;
+    final pending = _allCreators;
+    if (pending != null) return pending;
+    final old = <Provider>[];
+    final started = _allCreators = api.allCreators(
+      load: (site) async {
+        final provider = site.provider;
+        final saved = await cache.creators(provider.id, provider.host);
+        if (saved == null) return _downloadCreators(site);
+        final age = DateTime.now().difference(saved.at);
+        if (age > _creatorsFreshFor &&
+            (age > _creatorsKeptFor || !await savingData())) {
+          old.add(provider);
+        }
+        return saved.data;
+      },
+    );
+    started.then(
+      (_) {
+        if (old.isNotEmpty) unawaited(_renewCreators(started, old));
+      },
+      onError: (Object _) {
+        if (identical(_allCreators, started)) _allCreators = null;
+      },
+    );
+    return started;
+  }
+
+  Future<List<Creator>> _downloadCreators(SiteApi site) async {
+    final creators = await site.allCreators();
+    final provider = site.provider;
+    unawaited(cache.saveCreators(provider.id, provider.host, creators));
+    return creators;
+  }
+
+  /// Downloads the [old] lists again and has [allCreators] give the result,
+  /// unless the providers changed meanwhile.
+  Future<void> _renewCreators(
+    Future<List<Creator>> shown,
+    List<Provider> old,
+  ) async {
+    final renewed = <Provider, List<Creator>>{};
+    try {
+      for (final provider in old) {
+        renewed[provider] = await _downloadCreators(api.on(provider));
+      }
+    } catch (e) {
+      // The saved list still works; the next launch tries again.
+      debugPrint('Could not renew the artist list: $e');
+      return;
+    }
+    if (!identical(_allCreators, shown)) return;
+    _allCreators = api.allCreators(
+      load: (site) async {
+        final provider = site.provider;
+        return renewed[provider] ??
+            (await cache.creators(provider.id, provider.host))?.data ??
+            await _downloadCreators(site);
+      },
+    )..ignore();
+    creatorsRevision++;
+    notifyListeners();
   }
 
   /// The browsed site's popular tags, read once per session for Explore.

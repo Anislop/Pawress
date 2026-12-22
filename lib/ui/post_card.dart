@@ -25,7 +25,7 @@ class PostCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final viewed = dimViewed && AppScope.of(context).wasViewed(post);
-    final text = plainText(post.content);
+    final text = previewText(post);
     final media = post.media;
     final others = post.files.length - media.length;
     return InkWell(

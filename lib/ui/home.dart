@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+import '../core/app_state.dart';
 import '../core/config.dart';
 import '../core/feeds.dart';
 import '../core/for_you.dart';
@@ -87,8 +88,17 @@ class _HomeScreenState extends State<HomeScreen>
   void initState() {
     super.initState();
     final state = AppScope.read(context);
-    _forYou = ForYouFeed(state.api, state.forYouSignals);
-    _following = FollowingFeed(state.api, () => state.activeFollows);
+    _forYou = ForYouFeed(state.api, state.forYouSignals)
+      ..onRefreshed = _saver(AppState.forYouFeed)
+      ..seed(state.takeSavedFeed(AppState.forYouFeed));
+    // Artists may have been unfollowed since the posts were saved.
+    final followed = {for (final follow in state.activeFollows) follow.key};
+    _following = FollowingFeed(state.api, () => state.activeFollows)
+      ..onRefreshed = _saver(AppState.followingFeed)
+      ..seed([
+        for (final post in state.takeSavedFeed(AppState.followingFeed))
+          if (followed.contains(post.creatorKey)) post,
+      ]);
     _sources = state.sourceKey;
     _followSignature = _signature();
     state.addListener(_onState);
@@ -103,6 +113,12 @@ class _HomeScreenState extends State<HomeScreen>
     });
     unawaited(_checkForUpdate());
     _startPolling();
+  }
+
+  /// Saves a feed's first posts for the next launch to open with.
+  void Function(List<Post>) _saver(String feed) {
+    final state = AppScope.read(context);
+    return (posts) => unawaited(state.saveFeed(feed, posts));
   }
 
   void _startPolling() {
@@ -291,7 +307,12 @@ class _HomeScreenState extends State<HomeScreen>
     _sources = state.sourceKey;
     if (signature != _followSignature || moved) {
       _followSignature = signature;
-      if (_following.posts.isNotEmpty || _following.done) _following.refresh();
+      // Last session's posts wait for the tab to open, which refreshes them.
+      final waiting = _following.stale && !_following.loading;
+      if ((_following.posts.isNotEmpty || _following.done) &&
+          (moved || !waiting)) {
+        _following.refresh(keep: !moved);
+      }
     }
     // A provider was switched or moved to a mirror in the sidebar.
     if (moved && (_forYou.posts.isNotEmpty || _forYou.done)) _forYou.refresh();

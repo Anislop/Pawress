@@ -340,6 +340,7 @@ class ForYouFeed extends Feed {
 
   @override
   Future<List<Post>> fetchNext() async {
+    final started = generation;
     final signals = _signals();
     final now = DateTime.now().toUtc();
     final taste = Taste.from(signals, now: now);
@@ -359,11 +360,22 @@ class ForYouFeed extends Feed {
     final wantFollowing = queue.isEmpty && _pool.isEmpty
         ? 0
         : (_batch * signals.followingShare).round();
+
+    // Discovery fills at least what the artists aren't asked for, so when
+    // the buffer can't cover that a request is certain; it goes out
+    // alongside the artists' instead of after them.
+    var early =
+        _recentBuffer.length < (_batch - wantFollowing) * 1.5 && !_recentDone
+        ? _recent(_offset)
+        : null;
+    // A failure is dealt with where it's awaited below.
+    early?.ignore();
     for (var round = 0; round < _rounds; round++) {
       if (_pool.length >= wantFollowing * 2 || queue.isEmpty) break;
       final creators = queue.take(_parallel).toList();
       queue.removeRange(0, creators.length);
       final pages = await Future.wait(creators.map(_loadCreator));
+      if (started != generation) return const [];
       for (final page in pages) {
         _pool.addAll(page.where(wanted));
       }
@@ -386,11 +398,13 @@ class ForYouFeed extends Feed {
       requests++;
       final List<Post> page;
       try {
-        page = await _recent(_offset);
+        page = await (early ?? _recent(_offset));
+        early = null;
       } on ApiException {
         if (fromArtists.isEmpty) rethrow;
         break;
       }
+      if (started != generation) return const [];
       _offset += pageSize;
       if (page.length < pageSize) _recentDone = true;
       _recentBuffer.addAll(page.where(wanted));

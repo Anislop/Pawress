@@ -40,12 +40,14 @@ lib/
     config.dart        Provider (Pawchive, Coomer: hosts, mirror, services), user agent, page size
     models.dart        Creator, Post, MediaFile, Poll, Favorite, Like, Follow + NotifyLevel, Community*, UpdateNotice, PawchiveLink (+ findUrl), HashLookup, Blocklist, Visit, ... and JSON parsing; threadComments
     api.dart           ArchiveApi (all HTTP; routes to SiteApi for Pawchive and CoomerApi by service); scrapers for DMs, popular posts, tags, tagged posts, similar artists, community chats; random redirects; hash lookup
+    connection.dart    keepAliveClient: the HTTP client, idle connections kept for a minute
+    disk_cache.dart    DiskCache: feeds' first posts, artist names and artist lists kept between launches (cache folder, isolates)
     file_hash.dart     sha256Hex (streamed, for hash lookup) and isSha256
     store.dart         Store: SharedPreferencesAsync + secure storage (session cookie); AppSettings, ThemeChoice, DataSaver
     backup.dart        Backup file (follows, likes, blocklist, sign-in sealed with AES-GCM + PBKDF2), mergeFollows / mergeFavorites
-    feeds.dart         Feed (paged ChangeNotifier), OffsetFeed, PopularFeed (ranges, showRange), FollowingFeed (k-way merge)
+    feeds.dart         Feed (paged ChangeNotifier; seed, refresh(keep:), hasFresh), OffsetFeed, PopularFeed (ranges, showRange), FollowingFeed (k-way merge)
     for_you.dart       ForYouFeed: Taste (follows, likes, favorites, "not interested"), pickSources, takeBest, blendForYou
-    creators.dart      CreatorDirectory: cached, throttled profile lookups (feed posts carry only ids)
+    creators.dart      CreatorDirectory: throttled profile lookups kept for two weeks (feed posts carry only ids)
     updates.dart       UpdateChecker, pushable, Notifier (local notifications, banner channel, download progress), DownloadNotification, BackgroundUpdates (WorkManager)
     downloads.dart     DownloadManager queue (2 at once, 1 s apart) writing to a SAF folder via DownloadTarget
     app_update.dart    AppUpdater: GitHub releases check (AppRelease.newest) and install via the pawress/updater channel
@@ -69,6 +71,7 @@ lib/
     post_page.dart     Full post: text, translation, poll, actions, media, attachments, tags, newer / older post, comments
     translate.dart     PostTranslator (ML Kit language ID + offline translation) and TranslatePost
     media_viewer.dart  Full-screen viewer: gesture mode (pages sideways, swipe down closes) or Paginated mode (one vertical scroll), zoomable images, video with its controls under it, share / Set as, data saver
+    image_cache.dart   ThumbnailCache and cacheFor(url): small images apart from full files
     share.dart         shareImage / setImageAs (from the image cache), imageCacheBytes, clearImageCache
     links.dart         openPawchiveLink: a shared or opened pawchive.pw link to a post, artist or tag page
     creator_page.dart  Artist profile (banner, site, links, Follow, Similar artists sheet, search, block) + tabs; FollowButton, ArtistTile
@@ -87,6 +90,7 @@ lib/
 test/
   for_you_test.dart         Taste, source sampling, blending and ForYouFeed over fake fetches
   core_test.dart            Parsing, URLs, entity decoding, polls, fancards, comment threads, DM / popular / similar-artist / community scraping
+  loading_test.dart         Refresh keeping posts, request order, DiskCache, saved artist list and feeds, retry, FeedView's pill
   explore_test.dart         Tag page and tagged posts, random redirects, hash lookup, sha256Hex, the Random setting
   back_to_top_test.dart     BackToTop shows after two screens and scrolls up
   backup_test.dart          Backup encoding and sealing, merges, AppState likes and their account sync
@@ -126,6 +130,23 @@ docs/IMPLEMENTATION1.md     Backlog of ideas not built yet, with where each woul
   video uses `NetImage`, `netImageProvider` or `mediaHeaders` so the Pawress
   user agent is sent. A plain `Image.network` without headers gets a 403 from
   the file host.
+- **Loading.** Nothing that can show something shows a spinner. The first
+  page of For You and Following is saved (`Feed.onRefreshed`, `DiskCache`)
+  and seeds the feed at the next launch (`Feed.seed`), refreshed as soon as
+  its tab opens. `refresh(keep: true)` leaves the posts up until the new ones
+  arrive; when the user has scrolled (`Feed.reading`) they wait behind a
+  "New posts" pill. Use plain `refresh()` only when the old posts no longer
+  belong (another range or site). A `fetchNext` that awaits must check
+  `generation` before touching paging state. The artist list opens from disk
+  and is renewed after 6 hours (`creatorsRevision` changes; 7 days when data
+  saver holds back), sorted most favorited first where it's parsed. Pages
+  over 64 KB are decoded and turned into models in another isolate
+  (`SiteApi._read`), so its parse functions must be top level. A dropped GET
+  is tried once more; other methods never are.
+- **Image caches.** Thumbnails, avatars, banners and site icons go to
+  `ThumbnailCache` (2000 images); full files stay in the default cache (200).
+  Always pick with `cacheFor(url)`. Settings measures and clears both, with
+  the saved pages.
 - **Full files.** `MediaFile.fullUrl` gives `temp_url` or the file host URL,
   or null when the post must be fetched again; the viewer does that.
   Thumbnails exist only for images.

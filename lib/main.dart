@@ -17,14 +17,17 @@ Future<void> main() async {
   AndroidIntents.listen();
   final state = AppState()..notifyDownloads();
   runApp(PawressApp(state: state));
-  // Notifications are optional; a failure here must not hold the app on
-  // the splash screen.
+  await Future.wait([_startNotifications(), state.init()]);
+}
+
+/// Notifications are optional; a failure here must not hold the app on the
+/// splash screen.
+Future<void> _startNotifications() async {
   try {
     await Notifier.init();
   } catch (e) {
     debugPrint('Notifications unavailable: $e');
   }
-  await state.init();
 }
 
 class PawressApp extends StatefulWidget {

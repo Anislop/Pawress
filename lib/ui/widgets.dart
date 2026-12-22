@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +10,7 @@ import '../core/config.dart';
 import '../core/feeds.dart';
 import '../core/models.dart';
 import 'app_scope.dart';
+import 'image_cache.dart';
 import 'theme.dart';
 
 /// A network image sent with the app's user agent, which Pawchive requires.
@@ -38,6 +41,7 @@ class NetImage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => CachedNetworkImage(
     imageUrl: url,
+    cacheManager: cacheFor(url),
     httpHeaders: mediaHeaders,
     fit: fit,
     width: width,
@@ -68,8 +72,11 @@ class NetImage extends StatelessWidget {
   );
 }
 
-ImageProvider netImageProvider(String url) =>
-    CachedNetworkImageProvider(url, headers: mediaHeaders);
+ImageProvider netImageProvider(String url) => CachedNetworkImageProvider(
+  url,
+  headers: mediaHeaders,
+  cacheManager: cacheFor(url),
+);
 
 /// How much of an image has arrived, or null when the size isn't known.
 double? chunkProgress(ImageChunkEvent? event) {
@@ -192,13 +199,11 @@ class ServiceBadge extends StatelessWidget {
     final site = Service.of(service);
     final icon = ClipRRect(
       borderRadius: BorderRadius.circular(3),
-      child: Image.network(
+      child: NetImage(
         site.iconUrl,
-        headers: mediaHeaders,
         width: 14,
         height: 14,
-        errorBuilder: (_, _, _) =>
-            Icon(Icons.public, size: 14, color: Color(site.color)),
+        fallback: Icon(Icons.public, size: 14, color: Color(site.color)),
       ),
     );
     if (compact) return icon;
@@ -479,11 +484,32 @@ String longDate(DateTime? time) {
 /// HTML reduced to plain text for previews.
 String plainText(String html) => decodeEntities(
   html
-      .replaceAll(RegExp(r'<br\s*/?>|</p>|</div>', caseSensitive: false), '\n')
-      .replaceAll(RegExp(r'<[^>]+>'), '')
+      .replaceAll(_lineEnd, '\n')
+      .replaceAll(_tag, '')
       // The recent feed's `substring` can end partway through a tag.
-      .replaceAll(RegExp(r'<[^>]*$'), ''),
-).replaceAll(RegExp(r'\n{3,}'), '\n\n').trim();
+      .replaceAll(_openTag, ''),
+).replaceAll(_blankLines, '\n\n').trim();
+
+final _lineEnd = RegExp(r'<br\s*/?>|</p>|</div>', caseSensitive: false);
+final _tag = RegExp(r'<[^>]+>');
+final _openTag = RegExp(r'<[^>]*$');
+final _blankLines = RegExp(r'\n{3,}');
+
+/// The start of a post's text for the few lines a feed shows, worked out
+/// once per post: cards rebuild often, and artists' posts can be long.
+String previewText(Post post) => _previews[post] ??= _preview(post.content);
+
+final _previews = Expando<String>();
+
+String _preview(String html) {
+  const enough = 1000;
+  // The markup of a long post is mostly past what's shown.
+  final start = html.length > enough * 8
+      ? plainText(html.substring(0, enough * 8))
+      : '';
+  final text = start.length >= enough ? start : plainText(html);
+  return text.length > enough ? text.characters.take(enough).toString() : text;
+}
 
 /// Centered message for empty, loading and failed states.
 class StatusView extends StatelessWidget {
@@ -570,16 +596,45 @@ class FeedView extends StatefulWidget {
 }
 
 class _FeedViewState extends State<FeedView> {
+  ScrollPosition? _position;
+
   @override
   void initState() {
     super.initState();
     final feed = widget.feed;
-    if (feed.posts.isEmpty && !feed.loading && !feed.done) feed.refresh();
+    if (feed.loading) return;
+    if (feed.stale || (feed.posts.isEmpty && !feed.done)) {
+      feed.refresh(keep: true);
+    }
   }
 
+  /// Asks for the next page three screens before the end, so it's usually
+  /// there by the time it's reached.
   bool _onScroll(ScrollNotification notification) {
-    if (notification.metrics.extentAfter < 1200) widget.feed.loadMore();
+    final metrics = notification.metrics;
+    if (notification.depth != 0 || metrics.axis != Axis.vertical) return false;
+    _position = notification.context
+        ?.findAncestorStateOfType<ScrollableState>()
+        ?.position;
+    widget.feed.reading = metrics.pixels > _readingFrom;
+    if (metrics.extentAfter < math.max(1200, metrics.viewportDimension * 3)) {
+      widget.feed.loadMore();
+    }
     return false;
+  }
+
+  /// How far down counts as reading, so a refresh doesn't swap the posts.
+  static const _readingFrom = 120.0;
+
+  /// Shows the posts a refresh brought, from the top.
+  void _showFresh() {
+    widget.feed
+      ..reading = false
+      ..showFresh();
+    final nested = context.findAncestorStateOfType<NestedScrollViewState>();
+    if (nested != null) return scrollNestedToTop(nested);
+    final position = _position;
+    if (position != null) scrollToTop(position);
   }
 
   bool _isNew(Post post) {
@@ -607,9 +662,9 @@ class _FeedViewState extends State<FeedView> {
           feed.error == null) {
         WidgetsBinding.instance.addPostFrameCallback((_) => feed.loadMore());
       }
-      return BackToTop(
+      final list = BackToTop(
         child: RefreshIndicator(
-          onRefresh: feed.refresh,
+          onRefresh: () => feed.refresh(keep: true),
           edgeOffset: widget.overlapHandle == null ? 0 : 100,
           child: NotificationListener<ScrollNotification>(
             onNotification: _onScroll,
@@ -635,6 +690,34 @@ class _FeedViewState extends State<FeedView> {
           ),
         ),
       );
+      final failed = feed.stale && feed.error != null && posts.isNotEmpty;
+      return Stack(
+        children: [
+          list,
+          if (feed.hasFresh || failed)
+            Positioned(
+              // Clear of the collapsing header, which floats over the list.
+              top: widget.overlapHandle == null
+                  ? 12
+                  : MediaQuery.paddingOf(context).top + 116,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: failed
+                    ? _FeedPill(
+                        icon: Icons.refresh_rounded,
+                        label: 'Could not refresh. Try again',
+                        onTap: () => feed.refresh(keep: true),
+                      )
+                    : _FeedPill(
+                        icon: Icons.arrow_upward_rounded,
+                        label: 'New posts',
+                        onTap: _showFresh,
+                      ),
+              ),
+            ),
+        ],
+      );
     },
   );
 
@@ -645,7 +728,9 @@ class _FeedViewState extends State<FeedView> {
         title: empty ? 'Could not load posts' : 'Could not load more',
         body: feed.error,
         action: 'Try again',
-        onAction: feed.posts.isEmpty ? feed.refresh : feed.loadMore,
+        onAction: feed.posts.isEmpty || feed.stale
+            ? () => feed.refresh(keep: true)
+            : feed.loadMore,
       );
     }
     if (feed.loading) {
@@ -660,6 +745,47 @@ class _FeedViewState extends State<FeedView> {
     }
     return const SizedBox(height: 96);
   }
+}
+
+/// A button over the top of a feed whose posts are from before a refresh.
+class _FeedPill extends StatelessWidget {
+  const _FeedPill({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: pawPink,
+    shape: const StadiumBorder(),
+    elevation: 4,
+    child: InkWell(
+      customBorder: const StadiumBorder(),
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 16, 8),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: pawOutline, size: 18),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: const TextStyle(
+                color: pawOutline,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 }
 
 /// Where the posts that are new since the last visit end.

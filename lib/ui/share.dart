@@ -5,9 +5,11 @@ import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../core/config.dart';
+import '../core/disk_cache.dart';
 import '../core/downloads.dart';
 import '../core/intents.dart';
 import '../core/models.dart';
+import 'image_cache.dart';
 
 /// Where [shareImage] and [setImageAs] put the file they hand to another
 /// app. MainActivity's FileProvider only exposes this folder.
@@ -38,10 +40,8 @@ Future<void> _handOver(
   final url = file.fullUrl ?? file.thumbnailUrl;
   if (url == null) return say('This image is not available yet.');
   try {
-    final cached = await DefaultCacheManager().getSingleFile(
-      url,
-      headers: mediaHeaders,
-    );
+    final cached = await cacheFor(url)
+        .getSingleFile(url, headers: mediaHeaders);
     final folder = Directory(
       '${(await getTemporaryDirectory()).path}/$_sharedFolder',
     );
@@ -58,11 +58,17 @@ Future<void> _handOver(
   }
 }
 
-/// The bytes the image cache and shared files take on the device.
+/// The bytes the image caches, shared files and saved pages take on the
+/// device.
 Future<int> imageCacheBytes() async {
   final temp = await getTemporaryDirectory();
   var total = 0;
-  for (final name in [DefaultCacheManager.key, _sharedFolder]) {
+  for (final name in [
+    DefaultCacheManager.key,
+    ThumbnailCache.key,
+    DiskCache.folderName,
+    _sharedFolder,
+  ]) {
     final folder = Directory('${temp.path}/$name');
     if (!await folder.exists()) continue;
     await for (final entry in folder.list(recursive: true)) {
@@ -72,13 +78,16 @@ Future<int> imageCacheBytes() async {
   return total;
 }
 
-/// Empties the image cache: thumbnails, avatars and full images load again
-/// as they're shown.
+/// Empties the caches: thumbnails, avatars, full images and the saved pages
+/// load again as they're shown.
 Future<void> clearImageCache() async {
   await DefaultCacheManager().emptyCache();
+  await ThumbnailCache().emptyCache();
   final temp = await getTemporaryDirectory();
-  final shared = Directory('${temp.path}/$_sharedFolder');
-  if (await shared.exists()) await shared.delete(recursive: true);
+  for (final name in [DiskCache.folderName, _sharedFolder]) {
+    final folder = Directory('${temp.path}/$name');
+    if (await folder.exists()) await folder.delete(recursive: true);
+  }
   PaintingBinding.instance.imageCache
     ..clear()
     ..clearLiveImages();
